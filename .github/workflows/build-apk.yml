@@ -1,0 +1,83 @@
+name: Gerar APK Android (Só Contatos)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configurar Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Restaurar chave de assinatura do APK
+        uses: actions/cache@v4
+        with:
+          path: keystore/release.keystore
+          key: socontatos-release-keystore-v1
+
+      - name: Gerar chave de assinatura (se necessário)
+        run: |
+          mkdir -p keystore
+          if [ ! -f keystore/release.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore keystore/release.keystore \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias socontatos \
+              -storepass socontatos123 \
+              -keypass socontatos123 \
+              -dname "CN=SoContatos, OU=Mobile, O=SoContatos, L=BR, S=SP, C=BR"
+          fi
+
+      - name: Compilar APK assinado
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace \
+            -PKEYSTORE_FILE="${GITHUB_WORKSPACE}/keystore/release.keystore" \
+            -PKEYSTORE_PASSWORD=socontatos123 \
+            -PKEY_ALIAS=socontatos \
+            -PKEY_PASSWORD=socontatos123
+          cp app/build/outputs/apk/release/app-release.apk SoContatos.apk
+
+      - name: Salvar APK nos Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoContatos-APK
+          path: SoContatos.apk
+
+      - name: Publicar APK pronto na aba Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: "Só Contatos v1.0.${{ github.run_number }} (APK Android)"
+          body: |
+            ### 📱 Como baixar e instalar no celular
+            1. Em **Assets** logo abaixo, toque em **`SoContatos.apk`** para baixar.
+            2. Abra o arquivo `.apk` baixado no celular (permita instalar apps dessa fonte se o Android pedir).
+            3. Abra o app **Só Contatos** e ative os **3 botões de permissão** na tela inicial.
+            *(Se no Android 13+ o botão 3 avisar "Configuração restrita", toque no botão de ajuda dentro do próprio app para liberar nos 3 pontinhos).*
+          files: SoContatos.apk
