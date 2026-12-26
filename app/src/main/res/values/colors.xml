@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#1565C0</color>
+    <color name="primary_dark">#0D47A1</color>
+    <color name="surface_bg">#F5F7FA</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="text_primary">#1A1C1E</color>
+    <color name="text_secondary">#5F6368</color>
+    <color name="status_ok_bg">#E8F5E9</color>
+    <color name="status_ok_text">#1B5E20</color>
+    <color name="status_warn_bg">#FFF3E0</color>
+    <color name="status_warn_text">#E65100</color>
+</resources>
