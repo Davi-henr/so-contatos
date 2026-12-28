@@ -47,6 +47,9 @@ object ContactsHelper {
         val digitsA = a.filter { it.isDigit() }
         val digitsB = b.filter { it.isDigit() }
         if (digitsA.isEmpty() || digitsB.isEmpty()) return false
+
+        // Short codes (3 to 7 digits, like 28594 or 4004) must match exact digit length!
+        // Never allow a 5-digit SMS shortcode to suffix-match an 11-digit contact phone number.
         if (digitsA.length < 8 || digitsB.length < 8) {
             return digitsA == digitsB && digitsA.length >= 3
         }
@@ -62,7 +65,18 @@ object ContactsHelper {
         if (dddA != null && dddB != null && dddA != dddB) {
             return false
         }
-        return localA.takeLast(8) == localB.takeLast(8)
+
+        if (localA.length == localB.length) {
+            return localA == localB
+        }
+
+        // Handle legacy 8-digit mobile numbers saved before Brazil's 9th digit addition
+        val nineDigit = if (localA.length == 9) localA else if (localB.length == 9) localB else return false
+        val eightDigit = if (localA.length == 8) localA else if (localB.length == 8) localB else return false
+
+        val firstOfEight = eightDigit.firstOrNull() ?: return false
+        val isMobileRange = firstOfEight in '6'..'9'
+        return isMobileRange && nineDigit.startsWith("9") && nineDigit.substring(1) == eightDigit
     }
 
     fun isNumberInContacts(context: Context, rawNumber: String?): Boolean {
@@ -75,37 +89,38 @@ object ContactsHelper {
         // Safety fallback: never block calls/SMS if Contacts permission hasn't been granted yet
         if (!hasContactsPermission(context)) return true
 
-        if (queryPhoneLookup(context, target)) return true
-        if (digits != target && queryPhoneLookup(context, digits)) return true
-
+        // Only use PhoneLookup for full phone numbers (>= 8 digits), AND always verify with numbersMatch
+        // because Android's PhoneLookup suffix index returns false positives for 4-6 digit SMS shortcodes!
         if (digits.length >= 8) {
-            return try {
-                val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                context.contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    projection,
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    val idx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                    while (cursor.moveToNext()) {
-                        val saved = if (idx >= 0) cursor.getString(idx) else null
-                        if (!saved.isNullOrBlank() && numbersMatch(target, saved)) {
-                            return true
-                        }
-                    }
-                    false
-                } ?: false
-            } catch (_: Throwable) {
-                false
-            }
+            if (queryPhoneLookupVerified(context, target)) return true
+            if (digits != target && queryPhoneLookupVerified(context, digits)) return true
         }
 
-        return false
+        // Direct Phone table check (handles both exact shortcodes saved by user and normalized BR numbers)
+        return try {
+            val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext()) {
+                    val saved = if (idx >= 0) cursor.getString(idx) else null
+                    if (!saved.isNullOrBlank() && numbersMatch(target, saved)) {
+                        return true
+                    }
+                }
+                false
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
     }
 
-    private fun queryPhoneLookup(context: Context, number: String): Boolean {
+    private fun queryPhoneLookupVerified(context: Context, number: String): Boolean {
         return try {
             val uri = Uri.withAppendedPath(
                 ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
@@ -113,7 +128,38 @@ object ContactsHelper {
             )
             context.contentResolver.query(
                 uri,
-                arrayOf(ContactsContract.PhoneLookup._ID),
+                arrayOf(ContactsContract.PhoneLookup.NUMBER),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(ContactsContract.PhoneLookup.NUMBER)
+                while (cursor.moveToNext()) {
+                    val stored = if (idx >= 0) cursor.getString(idx) else null
+                    if (!stored.isNullOrBlank() && numbersMatch(number, stored)) {
+                        return true
+                    }
+                }
+                false
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun isValidSavedContactUri(context: Context, uriString: String?): Boolean {
+        val raw = uriString?.trim().orEmpty()
+        if (!raw.startsWith("content://com.android.contacts")) return false
+        // Ignore the device owner's self-profile URI ("Eu" in MessagingStyle)
+        if (raw.contains("/profile")) return false
+
+        if (!hasContactsPermission(context)) return true
+
+        return try {
+            val uri = Uri.parse(raw)
+            context.contentResolver.query(
+                uri,
+                arrayOf(ContactsContract.Contacts._ID),
                 null,
                 null,
                 null

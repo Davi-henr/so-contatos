@@ -16,7 +16,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Só Contatos"
+            android:text="Só Contatos v1.1"
             android:textColor="@color/primary_dark"
             android:textSize="26sp"
             android:textStyle="bold" />

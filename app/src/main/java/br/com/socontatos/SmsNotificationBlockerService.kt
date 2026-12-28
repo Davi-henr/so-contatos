@@ -2,9 +2,10 @@ package br.com.socontatos
 
 import android.app.Notification
 import android.app.Person
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -12,6 +13,19 @@ import android.service.notification.StatusBarNotification
 class SmsNotificationBlockerService : NotificationListenerService() {
 
     companion object {
+        private val NEVER_BLOCK_PACKAGES = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "org.telegram.messenger",
+            "org.telegram.messenger.web",
+            "com.instagram.android",
+            "com.facebook.orca",
+            "com.facebook.katana",
+            "org.thoughtcrime.securesms",
+            "com.discord",
+            "com.Slack"
+        )
+
         private val KNOWN_SMS_PACKAGES = setOf(
             "com.google.android.apps.messaging",
             "com.samsung.android.messaging",
@@ -19,15 +33,42 @@ class SmsNotificationBlockerService : NotificationListenerService() {
             "com.miui.mms",
             "com.motorola.messaging",
             "com.asus.message",
-            "com.oneplus.mms"
+            "com.oneplus.mms",
+            "com.sonyericsson.conversations",
+            "com.lge.message"
         )
+
+        private val SELF_NAMES = setOf("eu", "me", "você", "voce", "you")
+
+        private val IGNORED_CATEGORIES = setOf(
+            Notification.CATEGORY_SERVICE,
+            Notification.CATEGORY_PROGRESS,
+            Notification.CATEGORY_SYSTEM,
+            Notification.CATEGORY_STATUS
+        )
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val sweepRunnable = Runnable { sweepActiveSmsNotifications() }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        scheduleSweep(150L)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val notificationSbn = sbn ?: return
+        handleStatusBarNotification(notificationSbn, scheduleFollowUp = true)
+    }
+
+    private fun handleStatusBarNotification(
+        notificationSbn: StatusBarNotification,
+        scheduleFollowUp: Boolean
+    ) {
         try {
             val pkg = notificationSbn.packageName ?: return
             if (pkg == packageName) return
+            if (!isSmsAppPackage(pkg)) return
 
             if (!Prefs.isSmsBlockingEnabled(this) ||
                 Prefs.isTemporarilyPaused(this) ||
@@ -36,46 +77,122 @@ class SmsNotificationBlockerService : NotificationListenerService() {
                 return
             }
 
-            if (!isSmsAppPackage(pkg)) return
-
             val notification = notificationSbn.notification ?: return
             if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
-            if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+            if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
+                cleanupEmptySummaryNotifications(pkg, "")
+                if (scheduleFollowUp) scheduleSweep(200L)
+                return
+            }
+
+            val category = notification.category.orEmpty()
+            if (IGNORED_CATEGORIES.contains(category)) return
 
             val extras = notification.extras ?: return
-            val hasMessageContent = notification.category == Notification.CATEGORY_MESSAGE ||
+            val hasMessageContent = category == Notification.CATEGORY_MESSAGE ||
+                extras.containsKey(Notification.EXTRA_MESSAGES) ||
                 extras.containsKey(Notification.EXTRA_TEXT) ||
-                extras.containsKey(Notification.EXTRA_BIG_TEXT) ||
-                extras.containsKey(Notification.EXTRA_MESSAGES)
+                extras.containsKey(Notification.EXTRA_BIG_TEXT)
 
             if (!hasMessageContent) return
 
-            val title = (
-                extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                    ?: extras.getCharSequence(Notification.EXTRA_TITLE)
-                )?.toString()?.trim().orEmpty()
-
-            if (title.isEmpty()) return
-
+            val title = extractPrimarySenderLabel(notification, extras)
             if (isSenderAllowed(title, extras)) return
 
             // Non-contact SMS notification: cancel/dismiss immediately
             cancelNotification(notificationSbn.key)
             cleanupEmptySummaryNotifications(pkg, notificationSbn.key)
-            Prefs.addBlockedLog(this, "SMS silenciado", title)
+            Prefs.addBlockedLog(this, "SMS silenciado", title.ifEmpty { "Número desconhecido" })
+
+            if (scheduleFollowUp) {
+                scheduleSweep(200L)
+            }
         } catch (_: Throwable) {
             // Never crash background listener on unexpected OEM notification formats
         }
     }
 
-    private fun isSenderAllowed(title: String, extras: Bundle): Boolean {
-        if (Prefs.isWhitelisted(this, title)) return true
+    private fun scheduleSweep(delayMs: Long) {
+        mainHandler.removeCallbacks(sweepRunnable)
+        mainHandler.postDelayed(sweepRunnable, delayMs)
+    }
 
-        // 1. Check Person objects attached to the notification
-        for (person in extractPeople(extras)) {
+    private fun sweepActiveSmsNotifications() {
+        try {
+            if (!Prefs.isSmsBlockingEnabled(this) ||
+                Prefs.isTemporarilyPaused(this) ||
+                !ContactsHelper.hasContactsPermission(this)
+            ) {
+                return
+            }
+
+            val list = activeNotifications ?: return
+            val smsPackages = mutableSetOf<String>()
+
+            for (item in list) {
+                val pkg = item.packageName ?: continue
+                if (!isSmsAppPackage(pkg)) continue
+                smsPackages.add(pkg)
+                val flags = item.notification?.flags ?: 0
+                if ((flags and Notification.FLAG_GROUP_SUMMARY) == 0) {
+                    handleStatusBarNotification(item, scheduleFollowUp = false)
+                }
+            }
+
+            for (pkg in smsPackages) {
+                cleanupEmptySummaryNotifications(pkg, "")
+            }
+        } catch (_: Throwable) {
+            // Ignore sweep errors
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractPrimarySenderLabel(notification: Notification, extras: Bundle): String {
+        val msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (!msgBundles.isNullOrEmpty()) {
+            val latestBundle = msgBundles.lastOrNull() as? Bundle
+            if (latestBundle != null) {
+                val person = latestBundle.getParcelable<Person>("sender_person")
+                val pName = person?.name?.toString()?.trim().orEmpty()
+                if (pName.isNotEmpty() && !isSelfLabel(pName)) return pName
+
+                val senderText = latestBundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                if (senderText.isNotEmpty() && !isSelfLabel(senderText)) return senderText
+            }
+        }
+
+        val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        if (convTitle.isNotEmpty()) return convTitle
+
+        val stdTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        if (stdTitle.isNotEmpty()) return stdTitle
+
+        val ticker = notification.tickerText?.toString()?.trim().orEmpty()
+        if (ticker.contains(":")) {
+            return ticker.substringBefore(":").trim()
+        }
+        return ""
+    }
+
+    private fun isSelfLabel(label: String): Boolean {
+        return SELF_NAMES.contains(label.trim().lowercase())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isSenderAllowed(title: String, extras: Bundle): Boolean {
+        if (title.isNotEmpty() && Prefs.isWhitelisted(this, title)) return true
+
+        val selfPerson = extras.getParcelable<Person>(Notification.EXTRA_MESSAGING_PERSON)
+
+        // 1. Check Person objects attached to the latest incoming message & notification
+        for (person in extractIncomingPeople(extras, selfPerson)) {
             val uri = person.uri.orEmpty()
             if (uri.startsWith("content://com.android.contacts")) {
-                return true
+                if (ContactsHelper.isValidSavedContactUri(this, uri)) {
+                    return true
+                }
             }
             if (uri.startsWith("tel:")) {
                 val telNumber = Uri.decode(uri.removePrefix("tel:")).trim()
@@ -86,7 +203,7 @@ class SmsNotificationBlockerService : NotificationListenerService() {
                 }
             }
             val personName = person.name?.toString()?.trim().orEmpty()
-            if (personName.isNotEmpty()) {
+            if (personName.isNotEmpty() && !isSelfLabel(personName)) {
                 if (Prefs.isWhitelisted(this, personName) ||
                     ContactsHelper.isNumberInContacts(this, personName) ||
                     ContactsHelper.isNameInContacts(this, personName)
@@ -96,69 +213,87 @@ class SmsNotificationBlockerService : NotificationListenerService() {
             }
         }
 
-        // 2. Check MessagingStyle bundle senders
-        for (senderText in extractMessagingSenders(extras)) {
-            if (Prefs.isWhitelisted(this, senderText) ||
-                ContactsHelper.isNumberInContacts(this, senderText) ||
-                ContactsHelper.isNameInContacts(this, senderText)
+        // 2. Check latest MessagingStyle sender text
+        val latestSender = extractLatestMessagingSenderText(extras)
+        if (latestSender.isNotEmpty() && !isSelfLabel(latestSender)) {
+            if (Prefs.isWhitelisted(this, latestSender) ||
+                ContactsHelper.isNumberInContacts(this, latestSender) ||
+                ContactsHelper.isNameInContacts(this, latestSender)
             ) {
                 return true
             }
         }
 
         // 3. Check notification title (phone number or contact display name)
-        if (ContactsHelper.isNumberInContacts(this, title)) return true
-        if (ContactsHelper.isNameInContacts(this, title)) return true
+        if (title.isNotEmpty() && !isSelfLabel(title)) {
+            if (ContactsHelper.isNumberInContacts(this, title)) return true
+            if (ContactsHelper.isNameInContacts(this, title)) return true
+        }
 
         return false
     }
 
     @Suppress("DEPRECATION")
-    private fun extractPeople(extras: Bundle): List<Person> {
+    private fun extractIncomingPeople(extras: Bundle, selfPerson: Person?): List<Person> {
         val result = mutableListOf<Person>()
+
+        // Only inspect the LATEST message in EXTRA_MESSAGES so an earlier user reply ("SAIR")
+        // in the same thread doesn't whitelist a spam shortcode thread
+        val msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        if (!msgBundles.isNullOrEmpty()) {
+            val latestBundle = msgBundles.lastOrNull() as? Bundle
+            val person = latestBundle?.getParcelable<Person>("sender_person")
+            if (person != null && !isSameAsSelf(person, selfPerson)) {
+                result.add(person)
+            }
+        }
+
         val list = extras.getParcelableArrayList<Person>(Notification.EXTRA_PEOPLE_LIST)
         if (list != null) {
-            result.addAll(list)
-        }
-        val msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
-        if (msgBundles != null) {
-            for (item in msgBundles) {
-                val bundle = item as? Bundle ?: continue
-                val person = bundle.getParcelable<Person>("sender_person")
-                if (person != null) result.add(person)
+            for (person in list) {
+                if (!isSameAsSelf(person, selfPerson)) {
+                    result.add(person)
+                }
             }
         }
         return result
     }
 
-    @Suppress("DEPRECATION")
-    private fun extractMessagingSenders(extras: Bundle): List<String> {
-        val result = mutableListOf<String>()
-        val msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return result
-        for (item in msgBundles) {
-            val bundle = item as? Bundle ?: continue
-            val sender = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
-            if (sender.isNotEmpty()) result.add(sender)
+    private fun isSameAsSelf(person: Person, selfPerson: Person?): Boolean {
+        val uri = person.uri.orEmpty()
+        if (uri.contains("/profile")) return true
+
+        val pName = person.name?.toString()?.trim().orEmpty()
+        if (pName.isNotEmpty() && isSelfLabel(pName)) return true
+
+        if (selfPerson != null) {
+            val selfUri = selfPerson.uri.orEmpty()
+            if (selfUri.isNotEmpty() && selfUri == uri) return true
+            val selfName = selfPerson.name?.toString()?.trim().orEmpty()
+            if (selfName.isNotEmpty() && selfName.equals(pName, ignoreCase = true)) return true
+            val selfKey = selfPerson.key.orEmpty()
+            if (selfKey.isNotEmpty() && selfKey == person.key.orEmpty()) return true
         }
-        return result
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractLatestMessagingSenderText(extras: Bundle): String {
+        val msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return ""
+        val latestBundle = msgBundles.lastOrNull() as? Bundle ?: return ""
+        return latestBundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
     }
 
     private fun isSmsAppPackage(pkg: String): Boolean {
+        if (NEVER_BLOCK_PACKAGES.contains(pkg)) return false
+
         val defaultSms = try {
             Telephony.Sms.getDefaultSmsPackage(this)
         } catch (_: Throwable) {
             null
         }
         if (!defaultSms.isNullOrBlank() && pkg == defaultSms) return true
-        if (KNOWN_SMS_PACKAGES.contains(pkg)) return true
-
-        return try {
-            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
-            val resolved = packageManager.queryIntentActivities(intent, 0)
-            resolved.any { it.activityInfo?.packageName == pkg }
-        } catch (_: Throwable) {
-            false
-        }
+        return KNOWN_SMS_PACKAGES.contains(pkg)
     }
 
     private fun cleanupEmptySummaryNotifications(pkg: String, cancelledKey: String) {
